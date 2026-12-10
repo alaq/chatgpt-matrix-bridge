@@ -316,7 +316,6 @@ class SendTests(unittest.TestCase):
                                   'error': 'codex_rollout_unavailable'})
         self.assertEqual(self.calls, [])
         self.assertEqual(self.activation_ids, [])
-        self.assertFalse(self.journal.exists())
 
     def test_send_closes_catalog_when_initial_query_fails(self):
         class BrokenCatalog:
@@ -328,16 +327,23 @@ class SendTests(unittest.TestCase):
             with self.assertRaises(sqlite3.OperationalError):
                 send(self.root,self.journal,self.req)
         self.assertTrue(catalog.closed)
-        self.assertFalse(self.journal.exists())
 
-    def test_rollout_growth_after_preflight_rejects_before_owner_lookup(self):
-        with patch('codex_source.read_thread', side_effect=[([],False),OversizedRollout('oversized rollout')]):
-            result = send(self.root, self.journal, self.req)
-        self.assertEqual(result, {'version': 1, 'status': 'not_sent',
-                                  'error': 'codex_rollout_unavailable'})
+    def test_reconcile_without_receipt_never_opens_or_submits(self):
+        result = send(self.root, self.journal, {**self.req, 'reconcileOnly': True})
+        self.assertEqual(result['status'], 'not_sent')
+        self.assertEqual(self.connections, [])
         self.assertEqual(self.calls, [])
-        self.assertEqual(self.activation_ids, [])
-        self.assertEqual(list(self.journal.glob('*.json')), [])
+        self.assertEqual(send(self.root, self.journal, self.req)['status'], 'accepted')
+
+    def test_oversized_rollout_does_not_clear_a_pending_send(self):
+        self.lose_reply = True
+        with self.assertRaises(ConnectionError):
+            send(self.root, self.journal, self.req)
+        with self.rollout.open('r+b') as stream:
+            stream.truncate(128 * 1024 * 1024 + 1)
+        result = send(self.root, self.journal, {**self.req, 'reconcileOnly': True})
+        self.assertEqual(result['status'], 'uncertain')
+        self.assertEqual(len(self.calls), 1)
 
     def test_active_turn_is_steered_even_after_long_silence(self):
         self.record({'type':'task_started','turn_id':'active-turn'},'2026-09-01T00:00:00Z')
@@ -354,7 +360,7 @@ class SendTests(unittest.TestCase):
     def test_lost_receipt_reconciles_exact_client_id_without_resend(self):
         self.lose_reply = True
         with self.assertRaises(ConnectionError): send(self.root,self.journal,self.req)
-        result = send(self.root,self.journal,self.req)
+        result = send(self.root, self.journal, {**self.req, 'reconcileOnly': True})
         self.assertEqual(result['status'],'accepted')
         self.assertEqual(result['userMessageId'],'33333333-3333-4333-8333-333333333333')
         self.assertEqual(len(self.calls),1)
@@ -376,6 +382,9 @@ class SendTests(unittest.TestCase):
         self.assertEqual(len(self.calls),1)
         self.record({'type':'task_complete','turn_id':'active-turn'})
         self.inactive_rejection = False
+        checked = send(self.root, self.journal, {**self.req, 'reconcileOnly': True})
+        self.assertEqual(checked['status'], 'not_sent')
+        self.assertEqual(len(self.calls), 1)
         self.assertEqual(send(self.root,self.journal,self.req)['status'],'accepted')
         self.assertEqual([c[0] for c in self.calls],
                          ['thread-follower-steer-turn','thread-follower-start-turn'])

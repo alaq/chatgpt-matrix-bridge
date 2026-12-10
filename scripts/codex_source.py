@@ -333,17 +333,6 @@ def send(root, journal, request):
     transaction = request.get('transactionId', '')
     if len(transaction) != 64 or any(c not in '0123456789abcdef' for c in transaction):
         raise ValueError('invalid transaction')
-    db = catalog(root)
-    try:
-        row = db.execute('SELECT * FROM threads WHERE id=? AND archived=0', (cid[6:],)).fetchone()
-    finally:
-        db.close()
-    if row is None:
-        raise ValueError('local task is unavailable')
-    try:
-        messages, active = read_thread(root, row)
-    except OversizedRollout:
-        return {'version': 1, 'status': 'not_sent', 'error': 'codex_rollout_unavailable'}
     journal.mkdir(parents=True, mode=0o700, exist_ok=True)
     info=journal.lstat()
     if journal.is_symlink() or info.st_uid!=os.getuid() or info.st_mode & 0o077:
@@ -357,12 +346,12 @@ def send(root, journal, request):
         if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
             raise ValueError('unsafe local send lock')
         fcntl.flock(fd, fcntl.LOCK_EX)
-        return send_locked(root, journal, request, row, messages, active)
+        return send_locked(root, journal, request)
     finally:
         os.close(fd)
 
 
-def send_locked(root, journal, request, row, messages, active):
+def send_locked(root, journal, request):
     cid, transaction = request['conversationId'], request['transactionId']
     file = journal / (transaction + '.json')
     if file.is_symlink() or file.exists() and (file.stat().st_uid!=os.getuid() or file.stat().st_mode & 0o077 or file.stat().st_size>8192):
@@ -371,26 +360,33 @@ def send_locked(root, journal, request, row, messages, active):
     record = json.loads(file.read_text()) if file.exists() else None
     if record and any(record[k] != v for k, v in identity.items()):
         raise ValueError('transaction conflict')
-    if record and record.get('status') != 'not_sent':
-        if record.get('status') == 'accepted':
-            return {'version': 1, 'status': 'accepted', 'userMessageId': record['message_id']}
+    if record and record.get('status') == 'accepted':
+        return {'version': 1, 'status': 'accepted', 'userMessageId': record['message_id']}
+    pending = record and record.get('status') != 'not_sent'
+    # No turn can be dispatched before its submitting record is durable.
+    # Check under the same lock as submission, including explicit rejections.
+    if request.get('reconcileOnly') and not pending:
+        return {'version': 1, 'status': 'not_sent', 'error': 'codex_send_not_attempted'}
+    db = catalog(root)
+    try:
+        row = db.execute('SELECT * FROM threads WHERE id=?', (cid[6:],)).fetchone()
+    finally:
+        db.close()
+    if row is None or (row['archived'] and not pending):
+        return {'version': 1, 'status': 'uncertain' if pending else 'not_sent',
+                'error': 'codex_owner_unavailable'}
+    try:
+        messages, _active = read_thread(root, row, running_timeout=None)
+    except OversizedRollout:
+        return {'version': 1, 'status': 'uncertain' if pending else 'not_sent',
+                'error': 'codex_rollout_unavailable'}
+    if pending:
         matches = [m for m in messages if m.get('client_id') == record['client_id'] and m['role'] == 'user' and digest(m['text']) == identity['text_hash']]
         if len(matches) != 1:
             return {'version': 1, 'status': 'uncertain', 'error': 'codex_send_uncertain'}
         record.update(status='accepted', message_id=matches[0]['id'])
         atomic_record(file, record)
         return {'version': 1, 'status': 'accepted', 'userMessageId': record['message_id']}
-    db = catalog(root)
-    try:
-        row = db.execute('SELECT * FROM threads WHERE id=? AND archived=0', (cid[6:],)).fetchone()
-    finally:
-        db.close()
-    if row is None:
-        return {'version': 1, 'status': 'not_sent', 'error': 'codex_owner_unavailable'}
-    try:
-        _messages, active = read_thread(root, row, running_timeout=None)
-    except OversizedRollout:
-        return {'version': 1, 'status': 'not_sent', 'error': 'codex_rollout_unavailable'}
     try:
         ipc, owner = connect_owner(root, cid[6:])
     except (OSError, ValueError, KeyError, subprocess.SubprocessError):
