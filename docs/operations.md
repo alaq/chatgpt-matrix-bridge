@@ -167,3 +167,38 @@ After rollout, verify fresh source identity, health timestamps, existing Matrix
 message/event identities, no pending outbox, and unchanged archived/read state of
 previously repaired rooms. Test process restart independently of message submission.
 Live message tests must respect the operator's individual-message approval rules.
+
+## Retire the Matrix publisher while keeping browser access
+
+The supervisor owns two children. Stopping the LaunchAgent stops both.
+The optional top-level `publisher_control_path` in private `services.json`
+points to a separate, absolute path in the owner-only state directory.
+Without that setting the bridge keeps its startup behavior. A static
+`bridge.paused: true` always prevents publisher startup. Browser access
+continues to follow its own `web_control_path` or static browser setting.
+
+1. Wait for the Workspace host update to finish. Confirm the replacement
+   registration covers the desired rooms and no return routes still require
+   the old publisher. Stop submitting to the old rooms, then check for
+   zero pending sends, unresolved receipts and pending attachments.
+2. Prepare a private regular file (0600) containing
+   `{"version":1,"publisher_enabled":false}`. Set `publisher_control_path`
+   to that file. Keep the browser control and all login state unchanged.
+   Installing the updated supervisor and loading the new path requires one
+   coordinated supervisor restart during an approved maintenance window.
+   This initial restart interrupts browser access. Do not restart Workspace
+   or its separate Matrix bridge.
+3. Verify the browser is healthy, Workspace collection resumes and the
+   replacement bridge is unchanged. In `supervisor-status.json` check
+   `publisher_control_error` is null and `children.bridge` reports
+   `paused: true`, `running: false`, `stopping: false`, and a null PID.
+   Preserve rooms, history, keys and the receipt database.
+
+For subsequent changes, atomically replace only the publisher control file
+with the same private format. Use `publisher_enabled: true` to restore
+publishing after confirming room ownership, or `false` to pause after
+draining sends. Check the browser PID remains unchanged. The supervisor
+checks once per loop (about a second). An absent or invalid configured
+file pauses publishing and reports an error. A live pause requests
+graceful termination and waits for exit before allowing a new publisher.
+If stopping persists, investigate outstanding work before proceeding.

@@ -56,17 +56,21 @@ def stop_orphans(root):
             except ProcessLookupError:pass
 
 
-def web_enabled(path):
-    """Missing/invalid control state always stops automatic browser access."""
+def control_enabled(path, field):
+    """Read one private switch for one child."""
     path = Path(path)
-    if not path.is_absolute():raise ValueError('web control path must be absolute')
+    if not path.is_absolute():raise ValueError('child control path must be absolute')
     info = path.lstat()
     if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077 or info.st_size > 4096:
-        raise ValueError('web control file must be private and owned by the service user')
+        raise ValueError('child control file must be private and owned by the service user')
     state = json.loads(path.read_text())
-    if type(state) is not dict or type(state.get('version')) is not int or state['version'] != 1 or type(state.get('enabled')) is not bool:
-        raise ValueError('invalid web control state')
-    return state['enabled']
+    if type(state) is not dict or type(state.get('version')) is not int or state['version'] != 1 or type(state.get(field)) is not bool:
+        raise ValueError('invalid child control state')
+    return state[field]
+
+
+def web_enabled(path):
+    return control_enabled(path, 'enabled')
 
 
 def run(config_path):
@@ -102,6 +106,14 @@ def run(config_path):
                 except (OSError, ValueError, TypeError):
                     children['browser']['paused'] = True
                     control_error = 'control state unavailable or invalid'
+            publisher_error = None
+            if 'publisher_control_path' in cfg:
+                try:
+                    enabled = control_enabled(cfg['publisher_control_path'], 'publisher_enabled')
+                    children['bridge']['paused'] = cfg['bridge'].get('paused', False) or not enabled
+                except (OSError, ValueError, TypeError, RecursionError):
+                    children['bridge']['paused'] = True
+                    publisher_error = 'control state unavailable or invalid'
             for name, state in children.items():
                 process = state['process']
                 if process is not None and process.poll() is not None:
@@ -120,7 +132,9 @@ def run(config_path):
                             state['stop_deadline'] = now + 5
                             try:os.killpg(process.pid, signal.SIGTERM)
                             except ProcessLookupError:pass
-                        elif now >= state['stop_deadline']:
+                        # Let the publisher drain. Report a stuck stop rather than
+                        # forcing a kill while it may still be recording a receipt.
+                        elif name == 'browser' and now >= state['stop_deadline']:
                             try:os.killpg(process.pid, signal.SIGKILL)
                             except ProcessLookupError:pass
                     continue
@@ -142,6 +156,7 @@ def run(config_path):
                         atomic_json(metadata_path,{**spec.get('metadata',{}),'pid':state['process'].pid,'started_at':stamp,'startedAt':stamp,'supervised':True})
             atomic_json(root / 'supervisor-status.json', {
                 'version': 1, 'pid': os.getpid(), 'checked_at': time.time(),
+                'publisher_control_error': publisher_error,
                 'web_control_path': cfg.get('web_control_path'), 'web_control_error': control_error,
                 'children': {name: {'pid': state['process'].pid if state['process'] else None,
                     'process_identity':state['identity'],
