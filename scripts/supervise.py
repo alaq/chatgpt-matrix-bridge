@@ -56,6 +56,19 @@ def stop_orphans(root):
             except ProcessLookupError:pass
 
 
+def web_enabled(path):
+    """Missing/invalid control state always stops automatic browser access."""
+    path = Path(path)
+    if not path.is_absolute():raise ValueError('web control path must be absolute')
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077 or info.st_size > 4096:
+        raise ValueError('web control file must be private and owned by the service user')
+    state = json.loads(path.read_text())
+    if type(state) is not dict or type(state.get('version')) is not int or state['version'] != 1 or type(state.get('enabled')) is not bool:
+        raise ValueError('invalid web control state')
+    return state['enabled']
+
+
 def run(config_path):
     os.umask(0o077)
     config_path = Path(config_path).resolve()
@@ -76,18 +89,41 @@ def run(config_path):
         signal.signal(sig, stop)
     for name in ('browser', 'bridge'):
         spec = cfg[name]
+        if type(spec.get('paused', False)) is not bool:raise ValueError('service paused flag must be boolean')
         if not spec['argv'] or not Path(spec['argv'][0]).is_absolute() or not Path(spec['cwd']).is_absolute():
             raise ValueError('service commands and working directories must be absolute')
-        children[name] = dict(process=None, failures=0, next_start=0, started=0, spec=spec, identity=None)
+        children[name] = dict(process=None, failures=0, next_start=0, started=0, spec=spec, identity=None, paused=spec.get('paused', False), stop_deadline=None)
     try:
         while not stopping:
             now = time.monotonic()
+            control_error = None
+            if cfg.get('web_control_path'):
+                try:children['browser']['paused'] = not web_enabled(cfg['web_control_path'])
+                except (OSError, ValueError, TypeError):
+                    children['browser']['paused'] = True
+                    control_error = 'control state unavailable or invalid'
             for name, state in children.items():
                 process = state['process']
                 if process is not None and process.poll() is not None:
-                    state['failures'] = 0 if now - state['started'] >= 120 else state['failures'] + 1
-                    state['next_start'] = now + min(120, 2 ** min(state['failures'], 7))
+                    if state['stop_deadline'] is not None:
+                        state['failures'], state['next_start'] = 0, 0
+                    else:
+                        state['failures'] = 0 if now - state['started'] >= 120 else state['failures'] + 1
+                        state['next_start'] = now + min(120, 2 ** min(state['failures'], 7))
                     state['process'] = None
+                    state['identity'] = None
+                    state['stop_deadline'] = None
+                if state['paused'] or state['stop_deadline'] is not None:
+                    process = state['process']
+                    if process is not None and state['identity'] and process_identity(process.pid) == state['identity']:
+                        if state['stop_deadline'] is None:
+                            state['stop_deadline'] = now + 5
+                            try:os.killpg(process.pid, signal.SIGTERM)
+                            except ProcessLookupError:pass
+                        elif now >= state['stop_deadline']:
+                            try:os.killpg(process.pid, signal.SIGKILL)
+                            except ProcessLookupError:pass
+                    continue
                 if state['process'] is None and now >= state['next_start']:
                     spec = state['spec']
                     log_path = root / (name + '-supervised.log')
@@ -106,9 +142,11 @@ def run(config_path):
                         atomic_json(metadata_path,{**spec.get('metadata',{}),'pid':state['process'].pid,'started_at':stamp,'startedAt':stamp,'supervised':True})
             atomic_json(root / 'supervisor-status.json', {
                 'version': 1, 'pid': os.getpid(), 'checked_at': time.time(),
+                'web_control_path': cfg.get('web_control_path'), 'web_control_error': control_error,
                 'children': {name: {'pid': state['process'].pid if state['process'] else None,
                     'process_identity':state['identity'],
                     'running': state['process'] is not None and state['process'].poll() is None,
+                    'paused':state['paused'], 'stopping':state['stop_deadline'] is not None,
                     'consecutive_failures': state['failures']} for name, state in children.items()}})
             time.sleep(1)
     finally:
